@@ -1,0 +1,31 @@
+--- node.cpp
++++ node.cpp
+@@ -54,4 +54,5 @@
+ ILidarDriver * drv = NULL;
+ bool cut_angle = false;
+ int start_angle,end_angle;
++static ros::Publisher full_scan_pub;
+ void publish_scan(ros::Publisher *pub,
+@@ -148,3 +149,17 @@
+     pub->publish(scan_msg);
++
++    if (full_scan_pub.getNumSubscribers() == 0) return;
++
++    sensor_msgs::LaserScan full_scan_msg = scan_msg;
++    if (cut_angle) {
++        for (size_t i = 0; i < node_count; ++i) {
++            const size_t index = reverse_data ? node_count - 1 - i : i;
++            const float distance = static_cast<float>(nodes[i].dist_mm_q2) / 4000.0f;
++            full_scan_msg.ranges[index] = distance == 0.0f ?
++                std::numeric_limits<float>::infinity() : distance;
++            full_scan_msg.intensities[index] = static_cast<float>(nodes[i].quality >> 2);
++        }
++    }
++    full_scan_pub.publish(full_scan_msg);
+ }
+ 
+@@ -280,3 +295,4 @@
+     ros::NodeHandle nh;
+     ros::Publisher scan_pub = nh.advertise<sensor_msgs::LaserScan>("scan", 1000);
++    full_scan_pub = nh.advertise<sensor_msgs::LaserScan>("/tarkbot_scan_full", 1);
+     ros::NodeHandle nh_private("~");

@@ -1,0 +1,161 @@
+<launch>
+  <!-- Reuse the dashboard's already running base and lidar. Initial mode is STOP. -->
+  <arg name="map_path"/>
+  <arg name="region_path" default=""/>
+  <arg name="scan_map_name" default=""/>
+  <arg name="speed" default="0.12"/>
+  <arg name="scan_speed" default="$(arg speed)"/>
+  <arg name="turn_speed" default="0.45"/>
+  <!-- 行进路线上的雷达高障碍与可测低矮障碍：距车头前缘 15 cm 停车 -->
+  <arg name="stop_gap" default="0.15"/>
+  <arg name="clear_seconds" default="1.5"/>
+  <arg name="min_height" default="0.06"/>
+  <arg name="min_ahead" default="0.12"/>
+  <arg name="depth_diagnostics" default="false"/>
+  <!-- 视觉小鸡检测参数（用真实画面微调）：最小色块面积、忽略画面顶部比例。
+       max_aspect/min_fill 用来把地面黄胶带（细长条 9x24~9x30，长宽比 2.7~3.7）
+       与真小鸡（接近方形，长宽比 ~1）分开，见 chicken_vision_core。 -->
+  <arg name="chicken_min_area" default="150"/>
+  <arg name="chicken_roi_top" default="0.15"/>
+  <arg name="chicken_release_hold" default="1.0"/>
+  <arg name="chicken_max_aspect" default="2.2"/>
+  <arg name="chicken_min_fill" default="0.42"/>
+  <arg name="use_chicken_vision" default="true"/>
+
+  <node name="map_server" pkg="map_server" type="map_server"
+        args="&quot;$(arg map_path)&quot;" required="true"/>
+  <include file="$(find tarkbot_nav)/launch/include/tarkbot_amcl.launch">
+    <arg name="odom_frame" value="odom"/>
+    <arg name="base_frame" value="base_footprint"/>
+    <arg name="global_frame" value="map"/>
+    <arg name="odom_model_type" value="omni-corrected"/>
+  </include>
+  <rosparam command="load" file="$(find car_patrol)/config/navigation.yaml"/>
+  <!-- AMCL persists its previous estimate in ROS params, even across map changes.
+       Begin with a finite, uncertain prior. The bridge verifies the actual pose. -->
+  <rosparam param="amcl/initial_pose_x">0.0</rosparam>
+  <rosparam param="amcl/initial_pose_y">0.0</rosparam>
+  <rosparam param="amcl/initial_pose_a">0.0</rosparam>
+  <rosparam param="amcl/initial_cov_xx">0.25</rosparam>
+  <rosparam param="amcl/initial_cov_yy">0.25</rosparam>
+  <rosparam param="amcl/initial_cov_aa">0.62</rosparam>
+  <!-- 覆盖 AMCL 参数：本环境空旷、墙特征少，默认参数太信任会漂的里程计、
+       且修正太稀，跑起来会累积漂移。这里让修正更勤、多信激光、少信里程计、
+       粒子更多，并在定位丢失时快速恢复。放在 navigation.yaml 之后确保覆盖生效；
+       仅覆盖本 launch，不改共享的 amcl.launch / navigation.yaml。 -->
+  <rosparam param="amcl/update_min_d">0.03</rosparam>
+  <rosparam param="amcl/update_min_a">0.04</rosparam>
+  <rosparam param="amcl/odom_alpha1">0.08</rosparam>
+  <rosparam param="amcl/odom_alpha2">0.08</rosparam>
+  <rosparam param="amcl/odom_alpha3">0.08</rosparam>
+  <rosparam param="amcl/odom_alpha4">0.08</rosparam>
+  <rosparam param="amcl/odom_alpha5">0.08</rosparam>
+  <rosparam param="amcl/laser_max_beams">120</rosparam>
+  <rosparam param="amcl/min_particles">800</rosparam>
+  <rosparam param="amcl/max_particles">3000</rosparam>
+  <rosparam param="amcl/recovery_alpha_fast">0.10</rosparam>
+  <rosparam param="amcl/recovery_alpha_slow">0.003</rosparam>
+  <rosparam param="amcl/laser_likelihood_max_dist">3.0</rosparam>
+
+  <node name="dashboard_point_navigator" pkg="car_patrol" type="dashboard_point_navigator.py"
+        output="screen" required="true">
+    <param name="region_path" value="$(arg region_path)"/>
+    <param name="scan_map_name" value="$(arg scan_map_name)"/>
+    <param name="speed" type="double" value="$(arg speed)"/>
+    <param name="scan_speed" type="double" value="$(arg scan_speed)"/>
+    <param name="turn_speed" type="double" value="$(arg turn_speed)"/>
+    <param name="stop_gap" type="double" value="$(arg stop_gap)"/>
+    <param name="clear_seconds" type="double" value="$(arg clear_seconds)"/>
+    <param name="use_chicken_vision" type="bool" value="$(arg use_chicken_vision)"/>
+  </node>
+
+  <node name="patrol_velocity_gate" pkg="car_patrol" type="velocity_gate.py"
+        output="screen" required="true">
+    <param name="use_known_map" type="bool" value="true"/>
+    <!-- 行驶中"雷达-地图比对"校验已关闭（2026-11-25 实测）。
+         保留它的后果：车转弯后 AMCL 朝向有约 12 度残差（σ 只有 0.012 rad，
+         完全反映不出来），吻合率停在 55%，而恢复放行要求 58%，于是每 3 秒
+         报一次 AMCL_SCAN_MISMATCH、永久停在原地（日志里 182 次）。
+         这既是"自动暂停/隐式急停"，又永远无法自愈。设为 false 后回到
+         只靠 σ 门控 + 雷达前瞻 + 地图膨胀保护，车能正常走。 -->
+    <param name="verify_motion_pose" type="bool" value="false"/>
+    <param name="require_actuator_watchdog" type="bool" value="true"/>
+    <param name="speed" type="double" value="$(arg scan_speed)"/>
+    <param name="normal_speed" type="double" value="$(arg speed)"/>
+    <param name="turn_speed" type="double" value="$(arg turn_speed)"/>
+    <param name="use_depth" type="bool" value="false"/>
+    <param name="depth_topic" value="/car_dashboard/low_obstacle_cloud"/>
+    <param name="depth_state_required" type="bool" value="false"/>
+    <param name="stop_gap" type="double" value="$(arg stop_gap)"/>
+    <!-- 视觉小鸡检测：看到黄色小鸡即停车，替代不可靠的深度地面拟合 -->
+    <param name="use_chicken_vision" type="bool" value="$(arg use_chicken_vision)"/>
+  </node>
+
+  <!-- 点云仅供诊断。默认跳过，避免挤占 RGB 检测与底盘控制的计算资源。 -->
+  <node name="dashboard_depth_filter" pkg="car_patrol" type="dashboard_depth_filter.py"
+        if="$(arg depth_diagnostics)" output="screen" required="false">
+    <param name="min_height" type="double" value="$(arg min_height)"/>
+    <param name="min_ahead" type="double" value="$(arg min_ahead)"/>
+  </node>
+
+  <!-- 黄色小鸡视觉检测 -->
+  <node name="dashboard_chicken_vision" pkg="car_patrol" type="dashboard_chicken_vision.py"
+        output="screen" required="true">
+    <param name="h_min" type="int" value="20"/>
+    <param name="h_max" type="int" value="36"/>
+    <!-- s_min 90 -> 130：黄铜色物体（铜罐、金色门框）色相 21~23，和真小鸡
+         的 24 几乎重合，但饱和度只有 93~99；真小鸡饱和度 180 以上。
+         实测 s_min=120 就能把铜罐误判压掉，取 130 留余量。
+         曾有整个房间挂着一个铜罐，导致 gate 连续 22 分钟报
+         BRAKE_CHICKEN_VISION，自动模式一步都走不动。 -->
+    <param name="s_min" type="int" value="130"/>
+    <param name="v_min" type="int" value="90"/>
+    <param name="min_area" type="int" value="$(arg chicken_min_area)"/>
+    <param name="roi_top" type="double" value="$(arg chicken_roi_top)"/>
+    <param name="release_hold" type="double" value="$(arg chicken_release_hold)"/>
+    <param name="max_aspect" type="double" value="$(arg chicken_max_aspect)"/>
+    <param name="min_fill" type="double" value="$(arg chicken_min_fill)"/>
+    <!-- 新鲜度窗口与降采样：stride=2 时单帧处理 0.30 s，加传输 0.21 s 后
+         总年龄 0.51 s，越过 0.50 s 上限 → 每帧都被丢弃 → 状态永远 STALE →
+         门控 WAIT_CHICKEN_CAMERA，整车一步不走。stride=3 把处理压到约
+         0.13 s，窗口放宽到 0.8 s 留余量。 -->
+    <param name="stride" type="int" value="3"/>
+    <param name="stale_after" type="double" value="0.8"/>
+    <!-- 用 image_raw：astra 驱动一定发布它（bridge 的压缩相机流也是这个源），
+         而 image_rect_color 依赖 image_proc；万一 image_proc 没起，视觉节点就
+         收不到任何帧，判停会被静默关掉。黄色色块检测不需要去畸变。 -->
+    <param name="rgb_topic" value="/camera/rgb/image_raw"/>
+  </node>
+
+  <node name="dashboard_yaw_calibrator" pkg="car_patrol" type="dashboard_yaw_calibrator.py"
+        output="screen" required="true">
+    <!-- 原地扫朝向：位置锁在用户点的点不动，只在原地 ±180° 找车头方向。 -->
+    <param name="yaw_window_deg" type="double" value="180"/>
+  </node>
+
+  <node name="dashboard_watchdog" pkg="car_patrol" type="dashboard_watchdog.py"
+        output="screen" required="true">
+    <param name="speed" type="double" value="$(arg scan_speed)"/>
+    <param name="turn_speed" type="double" value="$(arg turn_speed)"/>
+  </node>
+  <!-- 定位恢复（整圈原地转）已停用：UI 入口早已删除，且它转圈要求四周 0.42m
+       全向净空，狭小房间会被拒绝并表现为"车不动"。起点定位改由
+       dashboard_yaw_calibrator 原地扫朝向完成。节点文件保留在板端，
+       需要时可取消注释恢复。 -->
+  <!-- <node name="dashboard_relocalizer" pkg="car_patrol" type="dashboard_relocalizer.py"
+        output="screen" required="true"/> -->
+  <node name="dashboard_point_mission" pkg="car_patrol" type="dashboard_point_mission.py"
+        output="screen" required="true"/>
+
+  <node name="dashboard_coverage_mission" pkg="car_patrol" type="dashboard_coverage_mission.py"
+        output="screen" required="true">
+    <param name="verify_motion_pose" type="bool" value="false"/>
+    <param name="region_path" value="$(arg region_path)"/>
+    <param name="scan_map_name" value="$(arg scan_map_name)"/>
+    <param name="lane_spacing" type="double" value="0.20"/>
+    <param name="lane_clearance" type="double" value="0.30"/>
+    <!-- 覆盖面验收门槛 80%：达到即收工，未达到才追加上限 2 轮的补扫点。 -->
+    <param name="coverage_target" type="double" value="0.80"/>
+    <param name="obstacle_skip_seconds" type="double" value="5.0"/>
+  </node>
+</launch>

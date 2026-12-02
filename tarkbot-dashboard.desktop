@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=小车全屋扫描控制台
+Comment=在 Jetson 上操作建图、遥控和全屋扫描
+Exec=/home/xtark/car_dashboard/launch_local_dashboard.sh
+Path=/home/xtark/car_dashboard
+Icon=applications-system
+Terminal=false
+Categories=Utility;
