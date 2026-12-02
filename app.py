@@ -37,7 +37,7 @@ import tkinter.font as tkfont
 import zlib
 from tkinter import messagebox, simpledialog, ttk
 
-from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageTk
 from region_editor import simplify_stroke, validate_polygon
 from ssh_output import SSHOutput
 from map_store import MAP_DIR as LOCAL_MAP_DIR, REGION_DIR as LOCAL_REGION_DIR
@@ -89,6 +89,20 @@ ROBOT_IPS = ('192.0.2.120', '198.51.100.42', '203.0.113.43', '192.0.2.12')
 ROBOT_HOST_NAME = 'tarkbot.local'
 KNOWN_HOSTS = ROBOT_IPS + (ROBOT_HOST_NAME,)
 ROBOT_HOST_KEY_ALIAS = '192.0.2.120'
+ROBOT_USER = 'xtark'
+ROBOT_SSH_KEY = 'tarkbot_ed25519'
+ROBOT_DEFAULT_HOST = ROBOT_HOST_NAME
+ORIN_PROFILE = os.environ.get('TARKBOT_PROFILE') == 'orin'
+if ORIN_PROFILE:
+    ROBOT_USER = os.environ.get('TARKBOT_ORIN_USER', 'orin')
+    if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', ROBOT_USER) is None:
+        raise ValueError('TARKBOT_ORIN_USER must be a valid Linux username')
+    ROBOT_SSH_KEY = os.environ.get('TARKBOT_ORIN_SSH_KEY', 'tarkbot_orin_ed25519')
+    ROBOT_HOST_NAME = os.environ.get('TARKBOT_ORIN_HOST', '192.0.2.104')
+    ROBOT_IPS = (ROBOT_HOST_NAME,)
+    KNOWN_HOSTS = ROBOT_IPS
+    ROBOT_HOST_KEY_ALIAS = os.environ.get('TARKBOT_ORIN_HOST_KEY_ALIAS', 'tarkbot-orin')
+    ROBOT_DEFAULT_HOST = ROBOT_HOST_NAME
 # 停车原因中英文对照表：key 是板端上报的 stop_code，
 # value 是 (中文标题, 给操作员的处置建议)，用于界面「停车原因」面板。
 STOP_LABELS = {
@@ -341,8 +355,13 @@ class HoverButton(tk.Button):
             else self._normal_bg
         image = Image.new('RGB', (width, height), self._parent_bg)
         draw = ImageDraw.Draw(image)
-        draw.rounded_rectangle((0, 0, width-1, height-1), radius=8,
-                               fill=fill, outline=self._button_border, width=1)
+        bounds = (0, 0, width - 1, height - 1)
+        if hasattr(draw, 'rounded_rectangle'):
+            draw.rounded_rectangle(bounds, radius=8, fill=fill,
+                                   outline=self._button_border, width=1)
+        else:
+            # Ubuntu 20.04 ships Pillow 7, which lacks rounded_rectangle.
+            draw.rectangle(bounds, fill=fill, outline=self._button_border)
         self._button_image = ImageTk.PhotoImage(image, master=self)
         tk.Button.configure(self, image=self._button_image)
 
@@ -463,6 +482,7 @@ class Dashboard:
 # odom_age 是底盘里程计数据年龄，用于判断底盘是否失联。
 # pending_navigation 暂存「先规划预览、核对成功后再提交目标」的待办任务。
         self.auto_mode = False
+        self.scan_reconnect_pending = False
         self.auto_busy = False
         self.auto_busy_since = 0.0   # auto_busy 置位时间，用于超时兜底解锁
         self.auto_gate_ready = False
@@ -551,7 +571,7 @@ class Dashboard:
 # 界面控件与这些变量绑定，变量变化会自动刷新对应 Label；
 # 各 Label 的初始文案写在这里，连接后由 pump() 收到的状态覆盖。
         self.live_map_status = tk.StringVar(value=self.live_map_text)
-        self.host = tk.StringVar(value='tarkbot.local')
+        self.host = tk.StringVar(value=ROBOT_DEFAULT_HOST)
         self.status_text = tk.StringVar(value='未连接')
         self.detail_text = tk.StringVar(value='点击“连接本机”以启动雷达和底盘' if local
                                         else '点击“连接小车”以启动雷达和底盘')
@@ -1441,7 +1461,7 @@ class Dashboard:
 
 # 点「连接小车」：先取消待重连任务，校验 IP 格式与私钥文件是否存在，
 # 递增 generation，开启后台线程 probe_hosts 去探测候选地址。
-# 私钥路径写死为 ~/.ssh/tarkbot_ed25519。
+# 两块板子分别使用自己的 SSH 密钥和用户。
     def connect(self):
         self.cancel_reconnect()
         if self.process is not None or self.connecting:
@@ -1462,7 +1482,7 @@ class Dashboard:
             messagebox.showerror('地址无效', '请输入小车的 IP 地址或主机名。')
             return
         key = os.path.join(os.environ.get('USERPROFILE', ''), '.ssh',
-                           'tarkbot_ed25519')
+                           ROBOT_SSH_KEY)
         if not os.path.isfile(key):
             messagebox.showerror('缺少 SSH 公钥', '找不到登录密钥：\n' + key)
             return
@@ -1513,7 +1533,7 @@ class Dashboard:
             if alias:
                 options += ['-o', 'HostKeyAlias=' + alias]
             try:
-                result = subprocess.run(options + ['xtark@' + candidate, 'true'],
+                result = subprocess.run(options + [ROBOT_USER + '@' + candidate, 'true'],
                                         stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL,
                                         timeout=7, creationflags=flags)
@@ -1525,7 +1545,8 @@ class Dashboard:
             # 校验身份；仍保持 StrictHostKeyChecking=yes，避免连错设备。
             # 上午版本就是这样做的：除 tarkbot.local 外都用同一份主机密钥，
             # 小车换网段后不需要重新接受指纹。
-            alias = None if candidate == ROBOT_HOST_NAME else ROBOT_HOST_KEY_ALIAS
+            alias = (None if not ORIN_PROFILE and candidate == ROBOT_HOST_NAME
+                     else ROBOT_HOST_KEY_ALIAS)
             self.queue_event(generation, {'type': 'probe_checking',
                                           'host': candidate})
             if attempt(candidate, alias):
@@ -1576,8 +1597,10 @@ class Dashboard:
         self.connection_logger.info('SSH bridge opening; host=%s', host)
         command = ['ssh', '-4', '-T', '-i', key, '-o', 'BatchMode=yes',
                    '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=3',
-                   '-o', 'ServerAliveCountMax=5', 'xtark@' + host,
-                   'bash /home/xtark/car_dashboard/start_bridge.sh']
+                   '-o', 'ServerAliveCountMax=5', ROBOT_USER + '@' + host,
+                   'bash /home/' + ROBOT_USER + '/car_dashboard/start_bridge.sh']
+        if ORIN_PROFILE:
+            command[1:1] = ['-o', 'StrictHostKeyChecking=yes']
         if host_key_alias:
             command[1:1] = ['-o', 'HostKeyAlias=' + host_key_alias]
         if source_address:
@@ -1683,7 +1706,10 @@ class Dashboard:
                                      '已连接（上一轮导航进程已重置）' if
                                      event.get('stale_cleaned') else '已连接')
                 if event.get('offline_owned'):
+                    self.scan_reconnect_pending = False
                     self.auto_text.set('已连回离线扫描，可在此暂停或退出')
+                elif self.scan_reconnect_pending:
+                    self.auto_text.set('已重新连接，正在读取上次扫描进度…')
                 if self.map_text.get() == '地图：连接已断开':
                     self.map_text.set('地图：已重新连接，可开始建图或查看地图')
                 self.update_map_buttons()
@@ -2223,6 +2249,8 @@ class Dashboard:
     def bridge_closed(self, reason=None):
         was_connected = self.connected
         offline_active = bool(self.coverage_data.get('offline_active'))
+        if was_connected and self.auto_mode:
+            self.scan_reconnect_pending = True
         if reason:
             self.last_connection_error = reason
         return_code = self.process.poll() if self.process is not None else None
@@ -2289,11 +2317,11 @@ class Dashboard:
         self.map_text.set('地图：连接已断开')
         if not self.local:
             self.wifi_text.set('小车 Wi-Fi：连接中断，等待重连')
-        if self.auto_mode:
+        if was_connected and self.auto_mode:
             self.auto_text.set(
                 '控制台连接中断；离线扫描由小车执行，重连后查看状态'
                 if offline_active else
-                '连接中断，板端心跳超时停车；重连后请核对并继续上次扫描')
+                '连接中断，板端心跳超时停车；正在重新连接')
         self.refresh_stop_reason()
         self.update_map_buttons()
         self.set_view('radar')
@@ -2318,8 +2346,11 @@ class Dashboard:
                                  else '连接小车后点击“启用相机”')
             self.camera_image = None
         elif min(width, height) >= 4:
-            box = (width - 2, height - 2)
-            photo = ImageOps.contain(self.camera_frame, box, method=RESAMPLING.LANCZOS)
+            frame_width, frame_height = self.camera_frame.size
+            scale = min((width - 2) / frame_width, (height - 2) / frame_height)
+            size = (max(1, round(frame_width * scale)),
+                    max(1, round(frame_height * scale)))
+            photo = self.camera_frame.resize(size, RESAMPLING.LANCZOS)
             self.camera_image = ImageTk.PhotoImage(photo)
             canvas.coords(self.camera_picture, width / 2, height / 2)
             canvas.itemconfigure(self.camera_picture, image=self.camera_image)
@@ -2440,6 +2471,14 @@ class Dashboard:
         else:
             detail = ''
         self.checkpoint_text.set(' · '.join(part for part in (detail, error) if part))
+        if self.scan_reconnect_pending:
+            self.scan_reconnect_pending = False
+            if data:
+                self.auto_text.set('已重新连接；请点「核对上次扫描」确认后继续')
+            elif error:
+                self.auto_text.set('已重新连接；读取上次进度失败，请重新连接后核对')
+            else:
+                self.auto_text.set('已重新连接；没有可续扫的进度，请重新预览')
         self.update_auto_buttons()
 
     def checkpoint_action(self):
@@ -3183,7 +3222,7 @@ class Dashboard:
 
     def upload_remote_region(self, name, host, temporary):
         key = os.path.join(os.environ.get('USERPROFILE', ''), '.ssh',
-                           'tarkbot_ed25519')
+                           ROBOT_SSH_KEY)
         flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         options = ['-i', key, '-o', 'BatchMode=yes',
                    '-o', 'ConnectTimeout=15', '-o', 'StrictHostKeyChecking=yes']
@@ -3192,13 +3231,13 @@ class Dashboard:
         source_address = local_wifi_address()
         if source_address:
             options += ['-o', 'BindAddress=' + source_address]
-        remote = '/home/xtark/car_patrol/config/' + name + '_scan_region.json'
+        remote = '/home/' + ROBOT_USER + '/car_patrol/config/' + name + '_scan_region.json'
         staged = remote + '.upload'
         subprocess.run(['scp', '-q'] + options + [temporary,
-            'xtark@' + host + ':' + staged], check=True, timeout=30,
+            ROBOT_USER + '@' + host + ':' + staged], check=True, timeout=30,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             creationflags=flags)
-        subprocess.run(['ssh', '-4', '-T'] + options + ['xtark@' + host,
+        subprocess.run(['ssh', '-4', '-T'] + options + [ROBOT_USER + '@' + host,
             'mv ' + staged + ' ' + remote], check=True, timeout=25,
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             creationflags=flags)
@@ -3437,6 +3476,7 @@ class Dashboard:
         self.pending_map_save = False
         self.preview_pending = None
         self.auto_mode = False
+        self.scan_reconnect_pending = False
         self.auto_busy = False
         self.home_locked = False
         self.amcl_pose = None

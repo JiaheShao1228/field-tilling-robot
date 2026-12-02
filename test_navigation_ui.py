@@ -217,6 +217,22 @@ class ScanUiTest(unittest.TestCase):
         request = json.loads(self.ui.process.stdin.getvalue().splitlines()[-1])
         self.assertEqual(request['cmd'], 'continue_saved')
 
+    def test_reconnected_scan_reports_actual_checkpoint_without_resuming(self):
+        self.ui.ssh_output = None
+        with patch.object(self.ui.connection_logger, 'info'):
+            self.ui.bridge_closed('小车状态回传超时')
+            self.assertIn('正在重新连接', self.ui.auto_text.get())
+            process = Process()
+            self.ui.process = self.ui.ssh_output = process
+            self.ui.queue_event(self.ui.generation, {'type': 'hello', 'auto_mode': False})
+            self.ui.pump()
+        self.assertIn('正在读取', self.ui.auto_text.get())
+        self.ui.queue_event(self.ui.generation, {'type': 'scan_checkpoint', 'data': None})
+        self.ui.pump()
+        self.assertIn('没有可续扫的进度', self.ui.auto_text.get())
+        self.assertEqual(kinds(process), ['map_list'])
+        self.assertFalse(self.ui.scan_reconnect_pending)
+
     def test_camera_frame_does_not_collapse_preview(self):
         self.root.update_idletasks()
         height = self.ui.camera_view.winfo_height()

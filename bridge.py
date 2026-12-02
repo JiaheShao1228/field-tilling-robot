@@ -1228,7 +1228,7 @@ class Bridge(object):
             raise RuntimeError('保存超时：请确认 /map 正在更新')
         output = process.communicate()[0]
         if process.returncode != 0 or not os.path.isfile(stem + '.pgm') or not os.path.isfile(stem + '.yaml'):
-            raise RuntimeError('保存失败：' + output[-180:])
+            raise RuntimeError(u'保存失败：' + output[-180:].decode('utf-8', 'replace'))
         self.send_map(stem + '.yaml', saved=True)
         self.emit({'type': 'map_list', 'names': self.available_maps()})
         self.emit({'type': 'map_status', 'running': True,
