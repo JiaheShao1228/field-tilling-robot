@@ -20,6 +20,9 @@ COVERAGE_GOAL_OFFSET = 3.
 COVERAGE_REJOIN_RESULT = 'COVERAGE_REJOIN'
 STOP_FROM_FRONT = .30
 WAIT_SECONDS = 10.
+GRID_MOVES = tuple((dy, dx, math.hypot(dx, dy)) for dy, dx in
+                   ((0, 1), (0, -1), (1, 0), (-1, 0),
+                    (1, 1), (1, -1), (-1, 1), (-1, -1)))
 
 
 def wrap(value):
@@ -135,14 +138,25 @@ class FixedGrid(object):
         return result
 
     def safe_with(self, dynamic_points):
-        temporary = np.zeros(self.free.shape, dtype=bool)
+        obstacles = set()
         for point in dynamic_points:
             cell = self.cell(point)
             if self.inside(cell):
-                temporary[cell] = True
-        if not temporary.any():
-            return self.static_safe.copy()
-        return self.static_safe & ~inflate(temporary, .22/self.resolution)
+                obstacles.add(cell)
+        safe = self.static_safe.copy()
+        if not obstacles:
+            return safe
+        rows, cols = zip(*obstacles)
+        padding = .22 / self.resolution
+        radius = int(math.ceil(padding))
+        height, width = safe.shape
+        top, bottom = max(0, min(rows) - radius), min(height, max(rows) + radius + 1)
+        left, right = max(0, min(cols) - radius), min(width, max(cols) + radius + 1)
+        temporary = np.zeros((bottom - top, right - left), dtype=bool)
+        temporary[np.asarray(rows) - top, np.asarray(cols) - left] = True
+        # With the radius included on all sides, no inflated cells lie outside this crop.
+        safe[top:bottom, left:right] &= ~inflate(temporary, padding)
+        return safe
 
     def plan(self, start, goal, dynamic_points=(), exact_goal=False,
              strict_endpoints=False, first_step_free=None):
@@ -182,8 +196,8 @@ class FixedGrid(object):
         cost = {first: 0.}
         parent = {}
         done = set()
-        moves = ((0, 1), (0, -1), (1, 0), (-1, 0),
-                 (1, 1), (1, -1), (-1, 1), (-1, -1))
+        height, width = safe.shape
+        goal_row, goal_col = last
         while queue:
             _, current = heapq.heappop(queue)
             if current in done:
@@ -208,22 +222,25 @@ class FixedGrid(object):
                         path.append(end)
                 return path, 'PLANNED'
             corners = self.static_safe if padded_start and current == first else safe
-            for dy, dx in moves:
-                nxt = (current[0]+dy, current[1]+dx)
-                if not self.inside(nxt) or not safe[nxt]:
+            row, col = current
+            current_cost = cost[current]
+            for dy, dx, step_cost in GRID_MOVES:
+                next_row, next_col = row + dy, col + dx
+                if not (0 <= next_row < height and 0 <= next_col < width
+                        and safe[next_row, next_col]):
                     continue
-                if dy and dx and (not corners[current[0], nxt[1]] or
-                                  not corners[nxt[0], current[1]]):
+                if dy and dx and (not corners[row, next_col] or not corners[next_row, col]):
                     continue
+                nxt = (next_row, next_col)
                 if current == first and first_step_free is not None and \
                         not first_step_free(self.world(nxt)):
                     continue
-                new_cost = cost[current]+math.hypot(dx, dy)
+                new_cost = current_cost + step_cost
                 if new_cost >= cost.get(nxt, float('inf')):
                     continue
                 cost[nxt] = new_cost
                 parent[nxt] = current
-                heuristic = math.hypot(nxt[0]-last[0], nxt[1]-last[1])
+                heuristic = math.hypot(next_row - goal_row, next_col - goal_col)
                 heapq.heappush(queue, (new_cost+heuristic, nxt))
         return [], 'NO_SAFE_ROUTE'
 
@@ -232,8 +249,19 @@ def route_obstacles(path, pose, dynamic_points, corridor=.21):
     """Only measured points in the remaining swept route get red markers."""
     if not path or len(path) < 2 or not dynamic_points:
         return [], None
+    points = np.asarray(dynamic_points, dtype=float).reshape((-1, 2))
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    rel = points - np.asarray([x, y])
+    ahead = c*rel[:, 0]+s*rel[:, 1]
+    across = -s*rel[:, 0]+c*rel[:, 1]
+    # 侧面和车尾的点不参与路径投影。
+    lane = (ahead > 0.) & (np.abs(across) <= BODY_HALF_WIDTH+.03)
+    if not np.any(lane):
+        return [], None
+    points, ahead = points[lane], ahead[lane]
     vertices = np.asarray(path, dtype=float).reshape((-1, 2))
-    position = np.asarray(pose[:2], dtype=float)
+    position = np.asarray([x, y], dtype=float)
     nearest = int(np.argmin(np.linalg.norm(vertices-position, axis=1)))
     vertices = vertices[max(0, nearest-1):]
     if len(vertices) < 2:
@@ -241,7 +269,6 @@ def route_obstacles(path, pose, dynamic_points, corridor=.21):
     starts, ends = vertices[:-1], vertices[1:]
     delta = ends-starts
     lengths = np.maximum(np.sum(delta*delta, axis=1), 1e-12)
-    points = np.asarray(dynamic_points, dtype=float).reshape((-1, 2))
     progress = np.clip(np.sum((points[:, None, :]-starts[None, :, :]) *
                               delta[None, :, :], axis=2)/lengths[None, :], 0, 1)
     projection = starts[None, :, :]+progress[:, :, None]*delta[None, :, :]
@@ -249,18 +276,9 @@ def route_obstacles(path, pose, dynamic_points, corridor=.21):
     on_path = distance <= corridor
     if not np.any(on_path):
         return [], None
-    x, y, yaw = pose
-    c, s = math.cos(yaw), math.sin(yaw)
-    rel = points[on_path]-np.asarray([x, y])
-    ahead = c*rel[:, 0]+s*rel[:, 1]
-    across = -s*rel[:, 0]+c*rel[:, 1]
-    # 只认车头正前方的障碍：侧面/后面贴得再近也不触发停车。
-    lane = (ahead > 0.) & (np.abs(across) <= BODY_HALF_WIDTH+.03)
-    if not np.any(lane):
-        return [], None
-    selected = points[on_path][lane]
+    selected = points[on_path]
     # 从车头前缘算起；负数表示已经贴进车身。
-    gap = ahead[lane]-BODY_HALF_LENGTH
+    gap = ahead[on_path]-BODY_HALF_LENGTH
     return [tuple(point) for point in selected[:80]], float(np.min(gap))
 
 

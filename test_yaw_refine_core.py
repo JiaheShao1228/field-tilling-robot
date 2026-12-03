@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent / 'patrol_integration'))
-from yaw_refine_core import (MapGrid, scan_to_points, body_to_world,
+from yaw_refine_core import (MapGrid, distance_field, scan_to_points, body_to_world,
                              refine, refine_yaw_only, refine_pose_anchored,
                              refine_confidence, score_pose, wrap)
 
@@ -50,6 +50,20 @@ def simulate_scan(grid, pose, max_range=4.0):
 
 
 class YawRefineTest(unittest.TestCase):
+    def test_distance_field_uses_both_sweeps_on_a_rectangular_grid(self):
+        blocked = np.zeros((6, 9), dtype=bool)
+        obstacles = [(0, 3), (2, 8), (5, 1)]
+        for row, col in obstacles:
+            blocked[row, col] = True
+        rows, cols = np.indices(blocked.shape)
+        expected = []
+        for row, col in obstacles:
+            dy, dx = np.abs(rows - row), np.abs(cols - col)
+            diagonal = np.minimum(dx, dy)
+            expected.append(np.maximum(dx, dy) - diagonal + math.sqrt(2) * diagonal)
+        np.testing.assert_allclose(distance_field(blocked), np.min(expected, axis=0),
+                                   rtol=0., atol=1.e-12)
+
     def test_outside_map_scan_endpoints_do_not_match(self):
         """地图外的雷达落点不能被当作墙体命中。"""
         occ, res, origin = make_room()

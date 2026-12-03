@@ -476,10 +476,7 @@ class PointNavigator(object):
         return True
 
     def radar_wait(self, pose, dynamic, gate, now):
-        marks, _ = route_obstacles(self.path, pose, dynamic)
-        live = self.live_route_marks(pose, marks)
         lidar_at = gate.get('lidar_brake_at')
-        brake_matches = []
         lidar_fresh = (gate.get('lidar_fresh', not gate) and
                        gate.get('map_state', 'READY') == 'READY')
         if lidar_fresh and gate.get('lidar_clear'):
@@ -491,6 +488,9 @@ class PointNavigator(object):
                 self.detail = 'ROUTE_CLEAR'
                 self.detour_reason = ''
             return False, None, []
+        marks, _ = route_obstacles(self.path, pose, dynamic)
+        live = self.live_route_marks(pose, marks)
+        brake_matches = []
         if (lidar_fresh and lidar_at is not None and
                 self.goal_started_at <= lidar_at <= now and
                 lidar_at != self.handled_lidar_brake_at):

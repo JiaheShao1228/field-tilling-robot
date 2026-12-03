@@ -29,37 +29,18 @@ def distance_field(occupied, free_value=20):
     """
     blocked = np.asarray(occupied, dtype=bool)
     height, width = blocked.shape
-    big = float(height + width + 1)
-    dist = np.where(blocked, 0.0, big)
+    dist = np.where(blocked, 0.0, float(height + width + 1))
+    columns = np.arange(width, dtype=float)
     diag = math.sqrt(2.0)
-    for y in range(height):
-        for x in range(width):
-            if blocked[y, x]:
-                continue
-            best = dist[y, x]
-            if y > 0:
-                best = min(best, dist[y - 1, x] + 1.0)
-            if x > 0:
-                best = min(best, dist[y, x - 1] + 1.0)
-            if y > 0 and x > 0:
-                best = min(best, dist[y - 1, x - 1] + diag)
-            if y > 0 and x < width - 1:
-                best = min(best, dist[y - 1, x + 1] + diag)
-            dist[y, x] = best
-    for y in range(height - 1, -1, -1):
-        for x in range(width - 1, -1, -1):
-            if blocked[y, x]:
-                continue
-            best = dist[y, x]
-            if y < height - 1:
-                best = min(best, dist[y + 1, x] + 1.0)
-            if x < width - 1:
-                best = min(best, dist[y, x + 1] + 1.0)
-            if y < height - 1 and x < width - 1:
-                best = min(best, dist[y + 1, x + 1] + diag)
-            if y < height - 1 and x > 0:
-                best = min(best, dist[y + 1, x - 1] + diag)
-            dist[y, x] = best
+    for sweep in (dist, dist[::-1, ::-1]):
+        for index, row in enumerate(sweep):
+            if index:
+                previous = sweep[index - 1]
+                np.minimum(row, previous + 1.0, out=row)
+                np.minimum(row[1:], previous[:-1] + diag, out=row[1:])
+                np.minimum(row[:-1], previous[1:] + diag, out=row[:-1])
+            # Reaching column x horizontally from j costs row[j] + x - j.
+            row[:] = np.minimum.accumulate(row - columns) + columns
     return dist
 
 

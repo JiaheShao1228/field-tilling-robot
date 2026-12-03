@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent / 'patrol_integration'))
-from point_route_core import (FixedGrid, ObstacleClock, limit_step,
+from point_route_core import (FixedGrid, ObstacleClock, inflate, limit_step,
                               route_obstacles)
 
 
@@ -20,6 +20,16 @@ class FixedPointRouteTest(unittest.TestCase):
         marks, gap = route_obstacles(path, (1, 2, 0), [(1.40, 2), (1.4, 2.8)])
         self.assertEqual(len(marks), 1)
         self.assertAlmostEqual(gap, .27, delta=.04)
+
+    def test_local_inflation_matches_full_map_near_edges_and_after_obstacle_leaves(self):
+        instances = [[(0, 38), (0, 38), (3, 43)], [(43, 95), (45, 99)], []]
+        for cells in instances:
+            full_map = np.zeros_like(self.map, dtype=bool)
+            for cell in cells:
+                full_map[cell] = True
+            points = [self.grid.world(cell) for cell in cells]
+            expected = self.grid.static_safe & ~inflate(full_map, .22 / self.grid.resolution)
+            np.testing.assert_array_equal(self.grid.safe_with(points), expected)
 
     def test_obstacle_waits_forever_without_detour(self):
         # 用户要求：地图外突然出现的障碍只停车等待，不绕行。
